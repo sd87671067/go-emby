@@ -1,0 +1,69 @@
+# 从本仓库源码构建并部署（MIT 开源版，不含授权校验，不连接任何授权服务）。
+#
+# 1. 在本文件所在目录创建 .env（POSTGRES_PASSWORD 会直接拼进数据库连接串，请使用字母数字）：
+#      printf 'POSTGRES_PASSWORD=%s\nADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > .env
+#      chmod 600 .env
+# 2. 构建并启动：
+#      docker compose -f compose.source.yaml up -d --build
+# 3. 访问 http://服务器IP:8097，用户名 admin，密码为 .env 中的 ADMIN_PASSWORD（仅首次初始化时生效）。
+#
+# 项目名与数据卷独立于官方镜像的 compose.yaml，两者不会互相覆盖。
+name: go-emby-source
+services:
+  go-emby:
+    container_name: go-emby-source
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "${PUID:-0}:${PGID:-0}"
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports: ["${HTTP_PORT:-8097}:8097"]
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      DATABASE_URL: postgres://emby:${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD}@postgres:5432/emby?sslmode=disable
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 .env 设置 ADMIN_PASSWORD，至少 12 个字符}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      BOOTSTRAP_API_KEY: ${BOOTSTRAP_API_KEY:-}
+      XIAOYA_USERNAME: ${XIAOYA_USERNAME:-dav}
+      XIAOYA_PASSWORD: ${XIAOYA_PASSWORD:-}
+      GO_EMBY_INSTANCE_ID: ${GO_EMBY_INSTANCE_ID:-}
+      MEDIA_INFO_ROOT: /app/data
+      FILE_MANAGER_ROOT: /media
+      MEDIA_ROOTS: ${MEDIA_ROOTS:-/media}
+    volumes:
+      - ${APP_DATA_PATH:-app-data}:/app/data
+      - ${APP_BACKUP_PATH:-app-backups}:/app/backups
+      # 默认 media 数据卷；可改成 /你的影视目录:/media:rw
+      - ${MEDIA_PATH:-media}:/media:rw
+    stop_grace_period: 45s
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE, FOWNER]
+    logging: &logging
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+  postgres:
+    image: postgres:17-bookworm
+    container_name: go-emby-source-postgres
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      POSTGRES_DB: emby
+      POSTGRES_USER: emby
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U emby -d emby"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    logging: *logging
+volumes:
+  app-data:
+  app-backups:
+  postgres-data:
+  media:

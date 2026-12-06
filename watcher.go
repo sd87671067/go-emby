@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"github.com/fsnotify/fsnotify"
 	"io/fs"
 	"log"
 	"os"
@@ -10,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 func (a *App) watchDelay() int {
@@ -35,10 +36,21 @@ func (a *App) watchMediaContext(ctx context.Context) {
 	watched := map[string]bool{}
 	pending := map[string]time.Time{}
 	changes := map[string]map[string]bool{}
+	fullRefresh := map[string]bool{}
+	retries := map[string]watchRegistrationRetry{}
 	running := map[string]bool{}
 	done := make(chan string, 32)
-	addTree := func(root string) {
-		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	queueFullRefresh := func(lib string, now time.Time) {
+		pending[lib] = now
+		fullRefresh[lib] = true
+		delete(changes, lib)
+	}
+	addTree := func(tree, root, lib string, now time.Time) {
+		retry := retries[root]
+		if now.Before(retry.next) {
+			return
+		}
+		err := boundedWalk(tree, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -57,22 +69,31 @@ func (a *App) watchMediaContext(ctx context.Context) {
 			return nil
 		})
 		if err != nil {
-			log.Printf("media watcher %s: %v", root, err)
+			if retry.delay == 0 {
+				log.Printf("media watcher %s: %v; retrying directory registration", root, err)
+			}
+			retries[root] = retry.afterFailure(now)
+			return
+		}
+		if tree == root && retry.delay != 0 {
+			delete(retries, root)
+			queueFullRefresh(lib, now)
 		}
 	}
-	syncRoots := func() {
+	syncRoots := func(now time.Time) {
 		next := map[string]string{}
 		libs := a.libraries()
 		if !a.defaultOn("watch_enabled") {
 			libs = nil
 			clear(pending)
 			clear(changes)
+			clear(fullRefresh)
 		}
 		for _, l := range libs {
 			for _, p := range l["Locations"].([]string) {
 				next[p] = l["Id"].(string)
-				if _, exists := roots[p]; !exists {
-					addTree(p)
+				if _, exists := roots[p]; !exists || !watched[p] || retries[p].delay != 0 {
+					addTree(p, p, next[p], now)
 				}
 			}
 		}
@@ -89,9 +110,14 @@ func (a *App) watchMediaContext(ctx context.Context) {
 				delete(watched, p)
 			}
 		}
+		for root := range retries {
+			if _, exists := next[root]; !exists {
+				delete(retries, root)
+			}
+		}
 		roots = next
 	}
-	syncRoots()
+	syncRoots(time.Now())
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	refresh := time.NewTicker(15 * time.Second)
@@ -110,9 +136,6 @@ func (a *App) watchMediaContext(ctx context.Context) {
 			for root, lib := range roots {
 				if ev.Name == root || strings.HasPrefix(ev.Name, root+"/") {
 					pending[lib] = time.Now()
-					if changes[lib] == nil {
-						changes[lib] = map[string]bool{}
-					}
 					target := filepath.Dir(ev.Name)
 					if strings.EqualFold(filepath.Ext(ev.Name), ".strm") {
 						target = ev.Name
@@ -122,12 +145,17 @@ func (a *App) watchMediaContext(ctx context.Context) {
 					} else if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() {
 						target = ev.Name
 					}
-					if target == root || strings.HasPrefix(target, root+"/") {
+					if !fullRefresh[lib] && (target == root || strings.HasPrefix(target, root+"/")) {
+						if changes[lib] == nil {
+							changes[lib] = map[string]bool{}
+						}
 						changes[lib][target] = true
 					}
 					if ev.Has(fsnotify.Create) {
 						if fi, err := os.Stat(ev.Name); err == nil && fi.IsDir() {
-							addTree(ev.Name)
+							if retries[root].delay == 0 {
+								addTree(ev.Name, root, lib, pending[lib])
+							}
 						}
 					}
 				}
@@ -137,6 +165,10 @@ func (a *App) watchMediaContext(ctx context.Context) {
 					if p == ev.Name || strings.HasPrefix(p, ev.Name+"/") {
 						w.Remove(p)
 						delete(watched, p)
+						if lib, ok := roots[p]; ok {
+							retries[p] = retries[p].afterFailure(time.Now())
+							queueFullRefresh(lib, time.Now())
+						}
 					}
 				}
 			}
@@ -145,18 +177,20 @@ func (a *App) watchMediaContext(ctx context.Context) {
 				return
 			}
 			log.Printf("media watcher: %v", err)
-			for _, lib := range roots {
-				pending[lib] = time.Now()
-				changes[lib] = nil
+			now := time.Now()
+			for root, lib := range roots {
+				queueFullRefresh(lib, now)
+				retries[root] = retries[root].afterFailure(now)
 			}
 		case lib := <-done:
 			delete(running, lib)
-		case <-refresh.C:
-			syncRoots()
+		case now := <-refresh.C:
+			syncRoots(now)
 		case now := <-tick.C:
 			if !a.defaultOn("watch_enabled") {
 				clear(pending)
 				clear(changes)
+				clear(fullRefresh)
 				continue
 			}
 			delay := time.Duration(a.watchDelay()) * time.Second
@@ -178,6 +212,7 @@ func (a *App) watchMediaContext(ctx context.Context) {
 						}
 					}
 					delete(changes, lib)
+					delete(fullRefresh, lib)
 					go func(id string, paths []string) {
 						a.scanLibraryScoped(id, false, len(paths) > 0, paths)
 						select {
@@ -189,4 +224,15 @@ func (a *App) watchMediaContext(ctx context.Context) {
 			}
 		}
 	}
+}
+
+type watchRegistrationRetry struct {
+	next  time.Time
+	delay time.Duration
+}
+
+func (r watchRegistrationRetry) afterFailure(now time.Time) watchRegistrationRetry {
+	r.delay = min(max(2*r.delay, 5*time.Second), 5*time.Minute)
+	r.next = now.Add(r.delay)
+	return r
 }

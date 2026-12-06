@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -70,6 +71,11 @@ func (a *App) scanLibraryOptions(lib string, incremental, allowEmpty bool) {
 	a.scanLibraryScoped(lib, incremental, allowEmpty, nil)
 }
 func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes []string) {
+	a.runLibraryScan(lib, scanCheckpoint{Incremental: incremental, AllowEmpty: allowEmpty, Scopes: scopes}, false)
+}
+
+func (a *App) runLibraryScan(lib string, task scanCheckpoint, recovering bool) {
+	incremental, allowEmpty, scopes := task.Incremental, task.AllowEmpty, task.Scopes
 	category := "scan"
 	if incremental || len(scopes) > 0 {
 		category = "update"
@@ -83,15 +89,27 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 	defer a.scan.RUnlock()
 	var jobErr error
 	defer func() { a.finishActivity(job, jobErr) }()
-	var root, kind, libraryName string
-	if a.db.QueryRow("SELECT path,kind,name FROM libraries WHERE id=?", lib).Scan(&root, &kind, &libraryName) != nil {
+	var root, kind, libraryName, status string
+	if a.db.QueryRow("SELECT path,kind,name,status FROM libraries WHERE id=?", lib).Scan(&root, &kind, &libraryName, &status) != nil {
 		jobErr = fmt.Errorf("媒体库不存在")
 		return
 	}
+	roots := a.libraryPaths(lib, root)
+	if recovering {
+		if status != "interrupted" {
+			return // A newer run has already taken over this library.
+		}
+		if !task.canResume(roots) {
+			jobErr = fmt.Errorf("扫描恢复范围无效或媒体目录已更改，请重新扫描")
+			return
+		}
+	}
+	task.Roots = roots
+	task.Version = 1
 	a.changeActivity(job, func(v *activityEntry) { v.State = "counting"; v.Name = libraryName })
 	start := time.Now()
 	gen := id()
-	if _, e := a.db.Exec("UPDATE libraries SET status='scanning',error='' WHERE id=?", lib); e != nil {
+	if e := a.startScanCheckpoint(lib, task); e != nil {
 		jobErr = e
 		return
 	}
@@ -104,9 +122,9 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 			status = "error"
 			message = scanErr.Error()
 		}
-		var count int
-		a.db.QueryRow("SELECT count(*) FROM items WHERE lib=? AND kind IN ('Movie','Episode')", lib).Scan(&count)
-		a.db.Exec("UPDATE libraries SET status=?,error=?,count=?,duration=?,scanned=? WHERE id=?", status, message, count, time.Since(start).Seconds(), time.Now().Unix(), lib)
+		if err := a.finishScanCheckpoint(lib, status, message, time.Since(start)); err != nil {
+			jobErr = errors.Join(jobErr, err)
+		}
 	}()
 	previous, e := a.previousSnapshot(lib)
 	if e != nil {
@@ -114,7 +132,6 @@ func (a *App) scanLibraryScoped(lib string, incremental, allowEmpty bool, scopes
 		return
 	}
 	current := fileSnapshot{}
-	roots := a.libraryPaths(lib, root)
 	for _, p := range roots {
 		if fi, e := os.Stat(p); e != nil || !fi.IsDir() {
 			scanErr = fmt.Errorf("媒体目录不可用，保留原索引")

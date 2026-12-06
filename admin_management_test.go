@@ -82,3 +82,52 @@ func TestWatcherDebounce(t *testing.T) {
 	}
 	t.Fatal("watcher did not remove last deleted file")
 }
+
+func TestWatcherReconcilesAfterUnavailableRootReturns(t *testing.T) {
+	a := testApp(t)
+	base := t.TempDir()
+	root := filepath.Join(base, "returning")
+	t.Setenv("MEDIA_ROOTS", base)
+	if _, err := a.db.Exec("INSERT INTO libraries(id,name,path,kind) VALUES('returning','returning',?,'movies')", root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO settings VALUES('watch_delay_seconds','10')"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.watchMediaContext(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+		a.scan.Lock()
+		a.scan.Unlock()
+	}()
+
+	// Allow the initial registration to fail before restoring the directory
+	// with a preexisting media file. The watcher cannot receive its create event.
+	time.Sleep(time.Second)
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "example.strm")
+	if err := os.WriteFile(path, []byte("https://example.invalid/video"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(35 * time.Second); time.Now().Before(deadline); {
+		var status string
+		var count int
+		if err := a.db.QueryRow("SELECT status,count FROM libraries WHERE id='returning'").Scan(&status, &count); err != nil {
+			t.Fatal(err)
+		}
+		if status == "idle" && count == 1 {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatal("watch registration recovered without indexing files created while it was unavailable")
+}

@@ -238,8 +238,16 @@ func (a *App) imageTag(i, kind, p string) string {
 		a.db.QueryRow("SELECT data FROM covers WHERE id=?", i).Scan(&b)
 		revision = digest(string(b))
 	} else if st, e := os.Stat(p); e == nil {
-		revision += fmt.Sprint(st.ModTime().UnixNano(), st.Size())
+		revision = fileImageRevision(p, st)
 	}
+	return imageRevisionTag(secret, i, kind, revision)
+}
+
+func fileImageRevision(p string, st os.FileInfo) string {
+	return p + fmt.Sprint(st.ModTime().UnixNano(), st.Size())
+}
+
+func imageRevisionTag(secret, i, kind, revision string) string {
 	h := hmac.New(sha256.New, []byte(secret))
 	h.Write([]byte(i + "|" + kind + "|" + revision))
 	return hex.EncodeToString(h.Sum(nil))[:32]
@@ -295,11 +303,7 @@ func (a *App) taggedImage(w http.ResponseWriter, r *http.Request, p string) bool
 	if !ok || (r.Method != "GET" && r.Method != "HEAD") {
 		return false
 	}
-	tag := q(r, "tag")
-	parts := strings.Split(strings.Trim(p, "/"), "/")
-	if tag == "" && len(parts) > 5 {
-		tag = parts[5]
-	}
+	tag := requestedImageTag(r, p)
 	if tag == "" {
 		return false
 	}
@@ -315,6 +319,30 @@ func (a *App) taggedImage(w http.ResponseWriter, r *http.Request, p string) bool
 	}
 	a.serveImage(w, r, i)
 	return true
+}
+
+func requestedImageTag(r *http.Request, path string) string {
+	if tag := q(r, "tag"); tag != "" {
+		return tag
+	}
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) > 5 {
+		return parts[5]
+	}
+	return ""
+}
+
+func setLocalArtworkCache(w http.ResponseWriter, r *http.Request, tag string) {
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if hmac.Equal([]byte(requestedImageTag(r, embyPath(r.URL.Path))), []byte(tag)) {
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	}
+	// A resized response must not validate against an original or a
+	// thumbnail with different bounds.
+	if width, height := thumbnailRequestSize(r); width != 0 || height != 0 {
+		tag += fmt.Sprintf("-thumb-%dx%d", width, height)
+	}
+	w.Header().Set("ETag", `"`+tag+`"`)
 }
 
 var posterHTTP = &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
@@ -373,13 +401,6 @@ func (a *App) serveImage(w http.ResponseWriter, r *http.Request, i string) {
 		}
 		return
 	}
-	tag := a.imageTag(i, kind, path)
-	w.Header().Set("ETag", `"`+tag+`"`)
-	w.Header().Set("Cache-Control", "private, max-age=3600")
-	if r.Header.Get("If-None-Match") == `"`+tag+`"` {
-		w.WriteHeader(304)
-		return
-	}
 	if path == "cover" {
 		var b []byte
 		var mime string
@@ -387,6 +408,7 @@ func (a *App) serveImage(w http.ResponseWriter, r *http.Request, i string) {
 			fail(w, 404, "图片不存在")
 			return
 		}
+		setLocalArtworkCache(w, r, imageRevisionTag(a.cursorSecret, i, kind, digest(string(b))))
 		w.Header().Set("Content-Type", mime)
 		if serveThumbnail(w, r, bytes.NewReader(b)) {
 			return
@@ -395,6 +417,13 @@ func (a *App) serveImage(w http.ResponseWriter, r *http.Request, i string) {
 		return
 	}
 	if strings.HasPrefix(path, "https://image.tmdb.org/") {
+		tag := a.imageTag(i, kind, path)
+		w.Header().Set("ETag", `"`+tag+`"`)
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		if r.Header.Get("If-None-Match") == `"`+tag+`"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		req, e := http.NewRequestWithContext(r.Context(), "GET", path, nil)
 		if e != nil {
 			fail(w, 502, "图片地址无效")
@@ -428,13 +457,21 @@ func (a *App) serveImage(w http.ResponseWriter, r *http.Request, i string) {
 		fail(w, 404, "图片不存在")
 		return
 	}
-	if f, e := os.Open(path); e == nil {
-		defer f.Close()
-		if serveThumbnail(w, r, f) {
-			return
-		}
+	f, err := os.Open(path)
+	if err != nil {
+		fail(w, http.StatusNotFound, "图片不存在")
+		return
 	}
-	http.ServeFile(w, r, path)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 20<<20 {
+		fail(w, http.StatusNotFound, "图片不存在")
+		return
+	}
+	setLocalArtworkCache(w, r, imageRevisionTag(a.cursorSecret, i, kind, fileImageRevision(path, st)))
+	if !serveThumbnail(w, r, f) {
+		http.ServeContent(w, r, filepath.Base(path), st.ModTime(), f)
+	}
 }
 func (a *App) rootDTO() M {
 	return M{"Id": "root", "Name": "媒体库", "Type": "UserRootFolder", "IsFolder": true, "DisplayPreferencesId": "root", "SortName": "媒体库", "ExternalUrls": []M{}, "ProviderIds": M{}, "Taglines": []string{}, "RemoteTrailers": []M{}, "ServerId": a.serverID, "ChildCount": len(a.libraries()), "ImageTags": M{}, "BackdropImageTags": []string{}, "UserData": M{"Played": false, "IsFavorite": false}}
@@ -459,6 +496,9 @@ func (a *App) browseRoute(w http.ResponseWriter, r *http.Request, u User, p stri
 	// Keep per-user authorization checks consistent with the original dispatcher.
 	if len(parts) >= 2 && strings.EqualFold(parts[0], "users") && !u.Admin && !u.API && parts[1] != u.ID && parts[1] != "me" {
 		return false
+	}
+	if len(parts) == 3 && strings.EqualFold(parts[0], "items") && a.itemHierarchyRoute(w, r, u, parts[1], parts[2]) {
+		return true
 	}
 	if l == "/library/mediafolders" {
 		respond(w, M{"Items": a.libraryDTOs(), "TotalRecordCount": len(a.libraries()), "StartIndex": 0})

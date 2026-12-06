@@ -99,7 +99,9 @@ func (a *App) init() {
 	if os.Getenv("SCHEMA_ONLY") == "1" {
 		return
 	}
-	a.db.Exec("UPDATE libraries SET status='interrupted',error='服务重启，请重新扫描' WHERE status='scanning'")
+	must(a.loadScanPause())
+	_, e = a.db.Exec("UPDATE libraries SET status='interrupted',error='服务重启，请重新扫描' WHERE status='scanning'")
+	must(e)
 	var n int
 	must(a.db.QueryRow("SELECT count(*) FROM users").Scan(&n))
 	if n == 0 {
@@ -337,6 +339,16 @@ func (a *App) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(w, M{"status": "ok"})
+		return
+	}
+	if l == "/favicon.ico" {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			fail(w, http.StatusMethodNotAllowed, "GET or HEAD required")
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if l == "/system/ping" {
@@ -1055,7 +1067,8 @@ func (a *App) items(w http.ResponseWriter, r *http.Request, u User, latest bool)
 	where := "1=1"
 	resume := strings.HasSuffix(strings.ToLower(r.URL.Path), "/resume") || strings.Contains(strings.ToLower(q(r, "Filters")), "isresumable")
 	args := []any{}
-	if !resume && !latest && (parentlessBrowse(r) || libraryTypes(r)) {
+	parent := q(r, "ParentId")
+	if !resume && !latest && (parentlessBrowse(r) || ((parent == "" || parent == "root" || parent == a.serverID) && libraryTypes(r))) {
 		respond(w, M{"Items": a.libraryDTOs(), "TotalRecordCount": len(a.libraries()), "StartIndex": 0})
 		return
 	}
@@ -1063,7 +1076,6 @@ func (a *App) items(w http.ResponseWriter, r *http.Request, u User, latest bool)
 		where += " AND kind IN ('Movie','Episode') AND id IN (SELECT item FROM userdata WHERE user_id=? AND position>0 AND played=0)"
 		args = append(args, u.ID)
 	}
-	parent := q(r, "ParentId")
 	if parent == "root" || parent == a.serverID {
 		parent = ""
 		if !strings.EqualFold(q(r, "Recursive"), "true") && q(r, "IncludeItemTypes") == "" {
@@ -1356,6 +1368,9 @@ func main() {
 	licenseClient.Refresh(licenseCtx)
 	go licenseClient.Run(licenseCtx)
 	go a.reclaimIdleMemory()
+	if err := a.restoreInterruptedScans(); err != nil {
+		log.Printf("restore interrupted scans: %v", err)
+	}
 	go a.watchMedia()
 	go a.runScanSchedule()
 	if e := a.migrateMedia(); e != nil {

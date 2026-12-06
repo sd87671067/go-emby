@@ -28,9 +28,7 @@ var thumbnailCache = struct {
 }{entries: make(map[string]thumbnailEntry)}
 var thumbnailSlots = make(chan struct{}, 2)
 
-// Bounded JPEG thumbnails for native clients. Original PNG/WebP stays available
-// when no resize is requested; transparent artwork is kept in PNG format.
-func serveThumbnail(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) bool {
+func thumbnailRequestSize(r *http.Request) (int, int) {
 	width, _ := strconv.Atoi(q(r, "MaxWidth"))
 	height, _ := strconv.Atoi(q(r, "MaxHeight"))
 	if width <= 0 {
@@ -51,11 +49,16 @@ func serveThumbnail(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) b
 			break
 		}
 	}
-	if width <= 0 && height <= 0 {
+	return min(max(width, 0), 4096), min(max(height, 0), 4096)
+}
+
+// Bounded JPEG thumbnails for native clients. Original PNG/WebP stays available
+// when no resize is requested; transparent artwork is kept in PNG format.
+func serveThumbnail(w http.ResponseWriter, r *http.Request, src io.ReadSeeker) bool {
+	width, height := thumbnailRequestSize(r)
+	if width == 0 && height == 0 {
 		return false
 	}
-	width = min(max(width, 0), 4096)
-	height = min(max(height, 0), 4096)
 	cacheKey := ""
 	if tag := w.Header().Get("ETag"); tag != "" {
 		cacheKey = fmt.Sprintf("%s:%d:%d", tag, width, height)

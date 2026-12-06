@@ -65,19 +65,66 @@ func (a *App) filesAPI(w http.ResponseWriter,r *http.Request) {
  if r.Method=="GET" {filesMu.RLock();defer filesMu.RUnlock()} else {filesMu.Lock();defer filesMu.Unlock()}
  root,e:=os.OpenRoot(fileRoot());if e!=nil {fileFail(w,e);return};defer root.Close()
  if r.Method=="GET" && r.URL.Path=="/api/files" {a.listFiles(w,r,root);return}
- if r.Method=="POST" && r.URL.Path=="/api/files/rename" {
-  var b struct{OldPath,NewPath string};if !body(w,r,&b){return}
-  old,e:=fileName(b.OldPath);if e!=nil {fileFail(w,e);return};next,e:=fileName(b.NewPath);if e!=nil {fileFail(w,e);return}
-  if old=="." || next=="." || filepath.Dir(old)!=filepath.Dir(next) || strings.TrimSpace(filepath.Base(next))=="" {fail(w,400,"只能重命名同级文件夹，不能操作根目录");return}
-  fi,e:=fileCheck(root,old);if e!=nil {fileFail(w,e);return};if !fi.IsDir(){fail(w,400,"只支持重命名文件夹");return}
-  if _,e=fileCheck(root,next);e==nil {fail(w,400,"同级目录已存在该名称");return} else if !errors.Is(e,fs.ErrNotExist){fileFail(w,e);return}
-  if e=a.filesAvailable(r.Context(),[]string{old});e!=nil{fail(w,403,e.Error());return}
-  // Hold the parent directory descriptor and atomically refuse overwrite.
-  dir,e:=root.Open(filepath.Dir(old));if e!=nil{fileFail(w,e);return};defer dir.Close()
-  e=unix.Renameat2(int(dir.Fd()),filepath.Base(old),int(dir.Fd()),filepath.Base(next),unix.RENAME_NOREPLACE)
-  if e!=nil{fileFail(w,e);return}
-  a.filesChanged([]string{old,next});respond(w,M{"ok":true});return
- }
+	if r.Method=="POST" && r.URL.Path=="/api/files/rename" {
+		var b struct{ OldPath, NewPath string }
+		if !body(w, r, &b) {
+			return
+		}
+		old, err := fileName(b.OldPath)
+		if err != nil {
+			fileFail(w, err)
+			return
+		}
+		next, err := fileName(b.NewPath)
+		if err != nil {
+			fileFail(w, err)
+			return
+		}
+		if old == "." || next == "." || filepath.Dir(old) != filepath.Dir(next) || strings.TrimSpace(filepath.Base(next)) == "" {
+			fail(w, http.StatusBadRequest, "只能在同级重命名，不能操作根目录")
+			return
+		}
+		info, err := fileCheck(root, old)
+		if err != nil {
+			fileFail(w, err)
+			return
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			fail(w, http.StatusBadRequest, "仅支持重命名文件和文件夹")
+			return
+		}
+		if _, err = fileCheck(root, next); err == nil {
+			fail(w, http.StatusBadRequest, "同级目录已存在该名称")
+			return
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			fileFail(w, err)
+			return
+		}
+		if err = a.filesAvailable(r.Context(), []string{old, next}); err != nil {
+			fail(w, http.StatusForbidden, err.Error())
+			return
+		}
+		if !a.scan.TryLock() {
+			fail(w, http.StatusConflict, "媒体库正在扫描，请完成后再操作")
+			return
+		}
+		defer a.scan.Unlock()
+
+		// Hold the parent directory descriptor and atomically refuse overwrite.
+		dir, err := root.Open(filepath.Dir(old))
+		if err != nil {
+			fileFail(w, err)
+			return
+		}
+		defer dir.Close()
+		if err = unix.Renameat2(int(dir.Fd()), filepath.Base(old), int(dir.Fd()), filepath.Base(next), unix.RENAME_NOREPLACE); err != nil {
+			fileFail(w, err)
+			return
+		}
+		a.filesChanged([]string{old, next})
+		respond(w, M{"ok": true})
+		return
+	}
  if r.Method=="DELETE" && r.URL.Path=="/api/files" {
   var b struct{Paths []string};if !body(w,r,&b){return}
   if len(b.Paths)==0 || len(b.Paths)>100 {fail(w,400,"请选择1至100个文件");return}

@@ -50,7 +50,7 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          IMAGE="ghcr.io/sd87671067/go-emby"
+          IMAGE="ghcr.io/dhxjdmd43794/go-emby"
           VERSION=""
 
           for i in $(seq 1 18); do
@@ -85,7 +85,7 @@ jobs:
           skopeo copy \
             --all \
             --retry-times 5 \
-            "docker://ghcr.io/sd87671067/go-emby:${{ steps.version.outputs.version }}" \
+            "docker://ghcr.io/dhxjdmd43794/go-emby:${{ steps.version.outputs.version }}" \
             "docker://docker.io/macaemby/go-emby:${{ steps.version.outputs.version }}"
 
       - name: Copy latest multi-platform image to Docker Hub
@@ -93,7 +93,7 @@ jobs:
           skopeo copy \
             --all \
             --retry-times 5 \
-            docker://ghcr.io/sd87671067/go-emby:latest \
+            docker://ghcr.io/dhxjdmd43794/go-emby:latest \
             docker://docker.io/macaemby/go-emby:latest
 
       - name: Verify Docker Hub images

@@ -39,7 +39,7 @@ Go Emby是用go语言编写的 Emby 兼容媒体服务器，提供 Web 管理界
 
 ```bash
 mkdir -p ~/go-emby && cd ~/go-emby
-curl -fLO https://raw.githubusercontent.com/sd87671067/go-emby/main/compose.yaml
+curl -fLO https://raw.githubusercontent.com/dhxjdmd43794/go-emby/main/compose.yaml
 docker compose up -d
 ```
 
@@ -56,7 +56,7 @@ docker compose exec go-emby cat /app/data/initial-admin-password
 ## 从源码构建（MIT 开源版）
 
 ```bash
-git clone https://github.com/sd87671067/go-emby.git && cd go-emby
+git clone https://github.com/dhxjdmd43794/go-emby.git && cd go-emby
 printf 'POSTGRES_PASSWORD=%s\nADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > .env
 chmod 600 .env
 docker compose -f compose.source.yaml up -d --build
@@ -86,7 +86,7 @@ docker compose -f compose.source.yaml up -d --build
 
 本仓库源码使用 MIT 协议，可自由使用、修改和分发，见 [LICENSE](LICENSE)。从源码构建的版本不包含授权校验，也不会连接任何授权服务。
 
-官方预构建镜像（`ghcr.io/sd87671067/go-emby`、`docker.io/macaemby/go-emby`）由另行维护的源码构建，不是由本仓库构建，不在 MIT 范围内。该镜像仍带授权校验，目前为免费模式，`LICENSE_KEY` 可留空；默认授权服务地址为 `https://tl.macacaaca.top`，主机机器标识用于设备绑定，迁移服务器后可能需要重新授权。相关配置见 [ENV_GUIDE.md](ENV_GUIDE.md)。
+官方预构建镜像（`ghcr.io/dhxjdmd43794/go-emby`、`docker.io/macaemby/go-emby`）由另行维护的源码构建，不是由本仓库构建，不在 MIT 范围内。该镜像仍带授权校验，目前为免费模式，`LICENSE_KEY` 可留空；默认授权服务地址为 `https://tl.macacaaca.top`，主机机器标识用于设备绑定，迁移服务器后可能需要重新授权。相关配置见 [ENV_GUIDE.md](ENV_GUIDE.md)。
 
 ## 交流群
 

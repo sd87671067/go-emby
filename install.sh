@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-REPO=sd87671067/go-emby
+REPO=dhxjdmd43794/go-emby
 BRANCH=main
 INSTALL_DIR=/opt/go-emby
 BASE_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
